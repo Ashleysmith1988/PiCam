@@ -672,14 +672,14 @@ NORMAL_PAGE = """<!DOCTYPE html>
   // ---- Binocular zoom (done on the Pi by cropping the camera sensor) ----
   var ZOOM_STEPS = [1, 1.25, 1.5, 2, 2.5, 3, 4];
   function sendZoom(z){
-    document.getElementById('zoomval').textContent = z.toFixed(1) + 'x';
+    document.getElementById('zoomval').textContent = (Math.round(z * 100) / 100) + 'x';
     var x = new XMLHttpRequest();
     x.open('POST', '/api/zoom');
     x.setRequestHeader('Content-Type', 'application/json');
     x.onload = function(){
       try {
         var r = JSON.parse(x.responseText);
-        document.getElementById('zoomval').textContent = r.zoom.toFixed(1) + 'x';
+        document.getElementById('zoomval').textContent = (Math.round(r.zoom * 100) / 100) + 'x';
       } catch(e) {}
     };
     x.send(JSON.stringify({zoom: z}));
@@ -832,6 +832,7 @@ LOOK_PAGE = """<!DOCTYPE html>
   <div class="small">The camera turns to follow your head. Look straight ahead and
     press the trigger (or tap) at any time to re-centre.<br>
     <b>Change view in VR:</b> press the trigger twice quickly (or double-tap).<br>
+    <b>Zoom:</b> click the top of the touchpad to zoom in, the bottom to zoom out (or swipe up / down).<br>
     <b>To leave VR:</b> hold the trigger for 2 seconds, or press the controller's Back button.</div>
   <div id="modes">
     <button data-view="driver">DRIVER</button><button data-view="gunner">GUNNER</button>
@@ -946,10 +947,8 @@ var VIEWS = ['driver', 'gunner', 'binos', 'clear'];
 var modeBanner = '', modeBannerUntil = 0;
 
 function setZoomForView(){
-  var x = new XMLHttpRequest();
-  x.open('POST', '/api/zoom');
-  x.setRequestHeader('Content-Type', 'application/json');
-  x.send(JSON.stringify({zoom: ov.view === 'binos' ? ov.zoom : 1}));
+  if (ov.view === 'binos') htZoom = ov.zoom;      // binoculars start at their own zoom
+  sendHtZoom();
 }
 function showModeButtons(){
   var bs = document.querySelectorAll('#modes button');
@@ -1062,6 +1061,48 @@ function drawOverlays(c){
   }
 }
 
+// =================== Zoom from the controller touchpad ===================
+var ZSTEPS = [1, 1.25, 1.5, 2, 2.5, 3, 4];
+var htZoom = ov.view === 'binos' ? ov.zoom : 1;
+function sendHtZoom(){
+  var x = new XMLHttpRequest();
+  x.open('POST', '/api/zoom');
+  x.setRequestHeader('Content-Type', 'application/json');
+  x.send(JSON.stringify({zoom: htZoom}));
+}
+function zoomStep(dir){
+  var next = htZoom, i;
+  if (dir > 0){ for (i = 0; i < ZSTEPS.length; i++) if (ZSTEPS[i] > htZoom){ next = ZSTEPS[i]; break; } }
+  else { for (i = ZSTEPS.length - 1; i >= 0; i--) if (ZSTEPS[i] < htZoom){ next = ZSTEPS[i]; break; } }
+  htZoom = next;
+  if (ov.view === 'binos') ov.zoom = htZoom;
+  modeBanner = 'ZOOM ' + (Math.round(htZoom * 100) / 100) + 'x'; modeBannerUntil = Date.now() + 1200;
+  sendHtZoom();
+}
+// Touchpad: click the top half to zoom in, bottom half to zoom out,
+// or swipe up / down. (Up on the pad is a negative y value.)
+var pad = {pressed: false, touched: false, y0: 0, y: 0, clicked: false};
+function handlePad(y, touched, pressed){
+  if (pressed && !pad.pressed){                    // click started
+    if (y < -0.3) zoomStep(1); else if (y > 0.3) zoomStep(-1);
+    pad.clicked = true;
+  }
+  if (touched && !pad.touched){ pad.y0 = y; pad.clicked = false; }   // finger down
+  if (touched) pad.y = y;
+  if (!touched && pad.touched && !pad.clicked){     // finger lifted: was it a swipe?
+    var d = pad.y - pad.y0;
+    if (d < -0.6) zoomStep(1); else if (d > 0.6) zoomStep(-1);
+  }
+  pad.pressed = pressed; pad.touched = touched;
+}
+function padFromGamepad(gp, pressIndex){
+  if (!gp || !gp.axes || gp.axes.length < 2) return;
+  var b = gp.buttons[pressIndex] || {};
+  var y = gp.axes[1];
+  var touched = !!(b.touched || b.pressed || Math.abs(gp.axes[0]) > 0.02 || Math.abs(y) > 0.02);
+  handlePad(y, touched, !!b.pressed);
+}
+
 // Trigger / tap: one press re-centres, two quick presses change the view
 var lastPress = 0;
 function pressed(){
@@ -1143,6 +1184,10 @@ function startXR(){
           pressStart = 0; session.end(); return;
         }
         session.requestAnimationFrame(frame);
+        for (var s = 0; s < session.inputSources.length; s++){
+          var src = session.inputSources[s];
+          if (src.gamepad) padFromGamepad(src.gamepad, src.gamepad.mapping === 'xr-standard' ? 2 : 0);
+        }
         var pose = f.getViewerPose(space);
         var layer = session.renderState.baseLayer;
         gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
@@ -1176,6 +1221,8 @@ function startWebVR(){
     vrDisplay.requestAnimationFrame(function frame(){
       vrDisplay.requestAnimationFrame(frame);
       vrDisplay.getFrameData(fd);
+      var pads = navigator.getGamepads ? navigator.getGamepads() : [];
+      for (var g = 0; g < pads.length; g++) if (pads[g] && pads[g].axes.length >= 2){ padFromGamepad(pads[g], 0); break; }
       var o = fd.pose && fd.pose.orientation;
       if (o) { var a = anglesFromQuat(o[0], o[1], o[2], o[3]); report(a[0], a[1]); }
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -1276,10 +1323,10 @@ headsetSupported(function(m){
   }
 });
 document.getElementById('bHeadset').onclick = function(){
-  sendServos = true;
+  sendServos = true; sendHtZoom();
   if (mode === 'xr') startXR(); else if (mode === 'webvr') startWebVR();
 };
-document.getElementById('bPhone').onclick = function(){ sendServos = true; startPhone(); };
+document.getElementById('bPhone').onclick = function(){ sendServos = true; sendHtZoom(); startPhone(); };
 document.getElementById('bTest').onclick = function(){
   sendServos = false;
   say('Test mode: servos are not moved');
