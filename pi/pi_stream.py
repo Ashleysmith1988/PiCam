@@ -20,6 +20,7 @@ import io
 import json
 import logging
 import os
+import shutil
 import socketserver
 import ssl
 import subprocess
@@ -62,6 +63,12 @@ BOOT_WAIT = 120              # seconds to wait for home Wi-Fi before hotspot
 GITHUB_REPO = "Ashleysmith1988/PiCam"
 GITHUB_FILE = "pi/pi_stream.py"     # where this script lives in the repository
 SCRIPT_PATH = os.path.abspath(__file__)
+# Which network the Pi starts on: "hotspot" (standalone, the default) or "home"
+STARTUP_FILE = os.path.join(os.path.dirname(SCRIPT_PATH), "picam-network.txt")
+HOTSPOT_IP = "10.42.0.1"
+# Rescue: a file with this name on the SD card's boot drive (readable from a PC)
+# forces home Wi-Fi at start-up
+RESCUE_FILE = "/boot/firmware/picam-home.txt"
 # -----------------------------------------------------------------------------
 
 
@@ -101,19 +108,70 @@ def saved_home_networks():
     return names
 
 
-def start_hotspot():
+def dhcp_available():
+    """The hotspot hands out addresses with dnsmasq (package dnsmasq-base)."""
+    return shutil.which("dnsmasq") is not None
+
+
+def ensure_hotspot_profile():
+    """(Re)write the hotspot settings every time, using plain WPA2 on
+    2.4 GHz channel 6 - the combination every device (Oculus Go included) accepts."""
+    settings = [
+        "connection.autoconnect", "no",
+        "802-11-wireless.ssid", HOTSPOT_SSID,
+        "802-11-wireless.mode", "ap",
+        "802-11-wireless.band", "bg",
+        "802-11-wireless.channel", "6",
+        "ipv4.method", "shared",
+        "ipv4.addresses", HOTSPOT_IP + "/24",
+        "ipv6.method", "disabled",
+        "wifi-sec.key-mgmt", "wpa-psk",
+        "wifi-sec.proto", "rsn",
+        "wifi-sec.pairwise", "ccmp",
+        "wifi-sec.group", "ccmp",
+        "wifi-sec.pmf", "disable",
+        "wifi-sec.psk", HOTSPOT_PASS,
+    ]
     if hotspot_exists():
-        code, _, err = nm("connection", "up", HOTSPOT_CON)
+        code, _, err = nm("connection", "modify", HOTSPOT_CON, *settings)
     else:
-        code, _, err = nm("device", "wifi", "hotspot", "ifname", "wlan0",
-                          "ssid", HOTSPOT_SSID, "password", HOTSPOT_PASS)
-    # Hotspot is only ever started on purpose, never automatically by NM
-    nm("connection", "modify", HOTSPOT_CON, "connection.autoconnect", "no")
-    if code == 0:
-        logging.info("Hotspot on")
-    else:
-        logging.info("Hotspot FAILED to start: %s", err)
+        code, _, err = nm("connection", "add", "type", "wifi", "ifname", "wlan0",
+                          "con-name", HOTSPOT_CON, *settings)
+    if code != 0:
+        logging.info("Hotspot settings could not be saved: %s", err)
     return code == 0
+
+
+def start_hotspot():
+    if not dhcp_available():
+        logging.info("WARNING: dnsmasq-base is not installed - devices can join PiCam "
+                     "but won't get an address. Fix: sudo apt install -y dnsmasq-base")
+    ensure_hotspot_profile()
+    code, _, err = nm("connection", "up", HOTSPOT_CON, timeout=45)
+    ok = code == 0 and current_connection() == HOTSPOT_CON
+    if ok:
+        logging.info("Hotspot on: join '%s', then open http://%s:%d/",
+                     HOTSPOT_SSID, HOTSPOT_IP, PORT)
+    else:
+        logging.info("Hotspot FAILED to start: %s", err or "not active")
+    return ok
+
+
+def startup_mode():
+    if os.path.exists(RESCUE_FILE):
+        return "home"
+    try:
+        with open(STARTUP_FILE) as f:
+            m = f.read().strip()
+    except OSError:
+        m = "hotspot"
+    return m if m in ("hotspot", "home") else "hotspot"
+
+
+def set_startup_mode(mode):
+    with open(STARTUP_FILE, "w") as f:
+        f.write(mode)
+    logging.info("Start-up network set to %s", mode)
 
 
 def go_home():
@@ -176,7 +234,8 @@ def net_status():
     ips = subprocess.run(["hostname", "-I"], capture_output=True,
                          text=True).stdout.split()
     return {"mode": mode, "network": con, "ip": ips[0] if ips else "",
-            "saved": saved_home_networks(), "hotspot_ssid": HOTSPOT_SSID}
+            "saved": saved_home_networks(), "hotspot_ssid": HOTSPOT_SSID,
+            "startup": startup_mode(), "dhcp": dhcp_available()}
 
 
 # ================================ Zoom =======================================
@@ -404,14 +463,40 @@ def run_later(fn, *args):
     threading.Thread(target=worker, daemon=True).start()
 
 
-def boot_fallback():
+def network_startup():
+    """Standalone by default: start the PiCam hotspot. If it won't start,
+    fall back to home Wi-Fi so the Pi can still be reached."""
+    for _ in range(30):                       # wait for NetworkManager
+        if nm("general", "status")[0] == 0:
+            break
+        time.sleep(1)
+    mode = startup_mode()
+    logging.info("Start-up network: %s%s", mode,
+                 " (rescue file found on the boot drive)" if os.path.exists(RESCUE_FILE) else "")
+
+    if mode == "hotspot":
+        time.sleep(3)
+        with net_lock:
+            for attempt in (1, 2):
+                if start_hotspot():
+                    return
+                time.sleep(5)
+            logging.info("Hotspot didn't start - joining home Wi-Fi instead")
+            for name in saved_home_networks():
+                if nm("connection", "up", name, timeout=45)[0] == 0:
+                    logging.info("Connected to home Wi-Fi '%s'", name)
+                    return
+        return
+
+    # Home mode: use home Wi-Fi, and the hotspot only if it can't be found
     if hotspot_exists():
         nm("connection", "modify", HOTSPOT_CON, "connection.autoconnect", "no")
     for _ in range(BOOT_WAIT):
-        if current_connection():
+        c = current_connection()
+        if c and c != HOTSPOT_CON:
             return
         time.sleep(1)
-    logging.info("No Wi-Fi after %ds - starting hotspot", BOOT_WAIT)
+    logging.info("No home Wi-Fi after %ds - starting hotspot", BOOT_WAIT)
     with net_lock:
         start_hotspot()
 
@@ -1446,6 +1531,17 @@ SETTINGS_PAGE = """<!DOCTYPE html>
   <div id="detail" class="small"></div>
   <button id="bHot" onclick="setMode('hotspot')">Use PiCam hotspot</button>
   <button id="bHome" class="alt" onclick="setMode('home')">Use home Wi-Fi</button>
+  <div id="dhcpwarn" class="small" style="display:none;color:#e55;margin-top:10px">
+    The hotspot needs one extra program. On home Wi-Fi, run:
+    <b>sudo apt install -y dnsmasq-base</b></div>
+</div>
+
+<h2>Start-up network</h2>
+<div class="card">
+  <div class="small">Which network the Pi uses when it's switched on.</div>
+  <button id="sHot" onclick="setStartup('hotspot')">PiCam hotspot (standalone)</button>
+  <button id="sHome" class="alt" onclick="setStartup('home')">Home Wi-Fi (for updates)</button>
+  <div id="sinfo" class="small" style="margin-top:10px"></div>
 </div>
 
 <h2>Join a Wi-Fi network</h2>
@@ -1483,6 +1579,13 @@ async function status(){
       (s.ip ? 'IP ' + s.ip : '') + (s.saved.length ? ' | Saved: ' + s.saved.join(', ') : '');
     document.getElementById('bHot').disabled  = s.mode==='hotspot';
     document.getElementById('bHome').disabled = s.mode==='home' || !s.saved.length;
+    document.getElementById('dhcpwarn').style.display = s.dhcp ? 'none' : 'block';
+    const sh = document.getElementById('sHot'), so = document.getElementById('sHome');
+    sh.style.background = s.startup==='hotspot' ? '#2b6cdf' : '#333';
+    so.style.background = s.startup==='home' ? '#2b6cdf' : '#333';
+    document.getElementById('sinfo').textContent = s.startup==='hotspot'
+      ? 'Starts as the ' + HS + ' hotspot (10.42.0.1). If that ever fails, it joins home Wi-Fi instead.'
+      : 'Starts on home Wi-Fi. If home Wi-Fi isn\\'t found within 2 minutes, it starts the ' + HS + ' hotspot.';
   }catch(e){}
 }
 function say(html){
@@ -1493,13 +1596,20 @@ async function post(url, body){
   return (await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},
                            body:JSON.stringify(body)})).json();
 }
+async function setStartup(mode){
+  await post('/api/startup',{mode});
+  status();
+  say(mode==='hotspot'
+    ? 'From the next switch-on, the Pi starts as the <b>'+HS+'</b> hotspot.'
+    : 'From the next switch-on, the Pi starts on home Wi-Fi.');
+}
 async function setMode(mode){
   await post('/api/mode',{mode});
   if (mode==='hotspot')
     say('Switching to hotspot. In about 20 seconds, join the <b>'+HS+'</b> Wi-Fi ' +
         'and open <b>http://10.42.0.1:8000/</b>');
   else
-    say('Switching to home Wi-Fi. Rejoin your home Wi-Fi and open ' +
+    say('Switching to home Wi-Fi until the Pi is next switched off. Rejoin your home Wi-Fi and open ' +
         '<b>http://picam.local:8000/</b> (or the Pi\\'s IP).<br><br>' +
         'If home Wi-Fi isn\\'t in range, the <b>'+HS+'</b> hotspot comes back within a minute.');
 }
@@ -1643,6 +1753,12 @@ class StreamingHandler(server.BaseHTTPRequestHandler):
             else:
                 return self._json({"ok": False, "error": "unknown mode"}, 400)
             self._json({"ok": True})
+        elif self.path == "/api/startup":
+            mode = body.get("mode")
+            if mode not in ("hotspot", "home"):
+                return self._json({"ok": False, "error": "unknown mode"}, 400)
+            set_startup_mode(mode)
+            self._json({"ok": True, "startup": mode})
         elif self.path == "/api/look":
             try:
                 servos.look(body.get("yaw", 0), body.get("pitch", 0))
@@ -1733,7 +1849,7 @@ if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
 
-    threading.Thread(target=boot_fallback, daemon=True).start()
+    threading.Thread(target=network_startup, daemon=True).start()
 
     picam2 = Picamera2()
     camera = picam2
