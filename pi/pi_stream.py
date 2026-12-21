@@ -21,6 +21,7 @@ import json
 import logging
 import os
 import socketserver
+import ssl
 import subprocess
 import threading
 import time
@@ -39,6 +40,17 @@ PORT = 8000
 QUALITY = Quality.MEDIUM     # LOW / MEDIUM / HIGH / VERY_HIGH
 FLIP = True                  # rotate 180 degrees
 ZOOM_MAX = 4.0               # highest binocular zoom (sensor crop)
+SECURE_PORT = 8443           # https, needed for VR head tracking
+
+# ---- Head-tracking servos (GPIO12 = pan, GPIO13 = tilt, hardware PWM) -------
+PAN_LIMIT = 80               # degrees left/right the camera may turn
+TILT_UP_LIMIT = 35           # degrees up
+TILT_DOWN_LIMIT = 25         # degrees down
+PAN_INVERT = False           # set True if the camera turns the wrong way
+TILT_INVERT = False
+PAN_TRIM = 0                 # nudge (degrees) if "straight ahead" is a bit off
+TILT_TRIM = 0
+SERVO_SPEED = 400            # fastest servo movement, degrees per second
 
 # ---- Network settings -------------------------------------------------------
 HOTSPOT_CON = "Hotspot"      # NetworkManager connection name
@@ -209,6 +221,115 @@ def set_zoom(z):
     except Exception as e:
         logging.info("Zoom failed: %s", e)
     return zoom_level
+
+
+# ============================ Head-tracking servos ===========================
+class Servos:
+    """Two servos on the Pi's hardware PWM (needs the pwm-2chan overlay)."""
+    PERIOD_NS = 20_000_000          # 50 Hz servo signal
+
+    def __init__(self):
+        self.chip = None
+        self.enabled = False
+        self.target = [0.0, 0.0]    # pan, tilt (degrees)
+        self.current = [0.0, 0.0]
+        self.written = [None, None]
+        self.last_input = 0.0
+        self.lock = threading.Lock()
+
+    def start(self):
+        try:
+            for name in sorted(os.listdir("/sys/class/pwm")):
+                path = os.path.join("/sys/class/pwm", name)
+                with open(os.path.join(path, "npwm")) as f:
+                    if int(f.read()) >= 2:
+                        self.chip = path
+                        break
+        except OSError:
+            pass
+        if not self.chip:
+            logging.info("Servos: no hardware PWM found (add the pwm-2chan line to config.txt)")
+            return
+        try:
+            for ch in (0, 1):
+                d = os.path.join(self.chip, "pwm%d" % ch)
+                if not os.path.isdir(d):
+                    self._write(os.path.join(self.chip, "export"), ch)
+                    for _ in range(50):              # wait for the files to appear
+                        if os.path.exists(os.path.join(d, "enable")):
+                            break
+                        time.sleep(0.02)
+                    time.sleep(0.1)
+                self._write(os.path.join(d, "period"), self.PERIOD_NS)
+                self._write(os.path.join(d, "duty_cycle"), 1_500_000)
+                self._write(os.path.join(d, "enable"), 1)
+            self.enabled = True
+            logging.info("Servos ready on %s", self.chip)
+            threading.Thread(target=self._loop, daemon=True).start()
+        except OSError as e:
+            logging.info("Servos: could not start PWM (%s)", e)
+
+    @staticmethod
+    def _write(path, value):
+        with open(path, "w") as f:
+            f.write(str(value))
+
+    def look(self, yaw, pitch):
+        pan = max(-PAN_LIMIT, min(PAN_LIMIT, float(yaw)))
+        tilt = max(-TILT_DOWN_LIMIT, min(TILT_UP_LIMIT, float(pitch)))
+        with self.lock:
+            self.target = [pan, tilt]
+            self.last_input = time.time()
+
+    def _set(self, ch, angle):
+        invert = PAN_INVERT if ch == 0 else TILT_INVERT
+        trim = PAN_TRIM if ch == 0 else TILT_TRIM
+        a = (-angle if invert else angle) + trim
+        pulse_us = max(500, min(2500, 1500 + a * 1000 / 90))
+        if self.written[ch] is None or abs(self.written[ch] - pulse_us) >= 2:
+            self._write(os.path.join(self.chip, "pwm%d" % ch, "duty_cycle"),
+                        int(pulse_us * 1000))
+            self.written[ch] = pulse_us
+
+    def _loop(self):
+        dt = 0.02
+        while True:
+            with self.lock:
+                target = list(self.target)
+                idle = time.time() - self.last_input > 2.0
+            if idle:                              # nobody looking: drift back to centre
+                target = [0.0, 0.0]
+            speed = (60 if idle else SERVO_SPEED) * dt
+            for ch in (0, 1):
+                diff = target[ch] - self.current[ch]
+                if abs(diff) < 0.7:              # ignore tiny head wobbles
+                    continue
+                self.current[ch] += max(-speed, min(speed, diff * 0.5))
+            try:
+                self._set(0, self.current[0])
+                self._set(1, self.current[1])
+            except OSError:
+                pass
+            time.sleep(dt)
+
+
+servos = Servos()
+
+
+# ============================== Secure server ================================
+def make_ssl_context():
+    """https with a self-made certificate (browsers need https for VR mode)."""
+    folder = os.path.dirname(SCRIPT_PATH)
+    cert = os.path.join(folder, "picam-cert.pem")
+    key = os.path.join(folder, "picam-key.pem")
+    if not (os.path.exists(cert) and os.path.exists(key)):
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                        "-keyout", key, "-out", cert, "-days", "3650",
+                        "-subj", "/CN=picam"], check=True, capture_output=True)
+        logging.info("Made a certificate for https")
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(cert, key)
+    return ctx
 
 
 # ============================== Self-update ==================================
@@ -463,7 +584,7 @@ NORMAL_PAGE = """<!DOCTYPE html>
   </div>
 </div>
 
-<nav id="nav"><a href="/vr">VR mode</a><a href="/settings">Settings</a></nav>
+<nav id="nav"><a id="lookLink" href="/look">Head tracking</a><a href="/vr">VR mode</a><a href="/settings">Settings</a></nav>
 <div id="zoombar" class="hidden">
   <button id="zin">+</button>
   <div id="zoomval">1.0x</div>
@@ -480,6 +601,9 @@ NORMAL_PAGE = """<!DOCTYPE html>
 </div>
 
 <script>
+  // Head tracking needs the secure (https) version of the page
+  document.getElementById('lookLink').href = 'https://' + location.hostname + ':8443/look';
+
   // ---- Keep the picture 4:3 and as large as the screen allows ----
   var stage = document.getElementById('stage');
   function fit(){
@@ -645,6 +769,299 @@ NORMAL_PAGE = """<!DOCTYPE html>
     x.send();
   }
   ping(); setInterval(ping, 3000);
+</script>
+</body></html>
+"""
+
+LOOK_PAGE = """<!DOCTYPE html>
+<html><head><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PiCam - Head tracking</title>
+<style>
+  html,body{margin:0;height:100%;background:#111;color:#eee;font:16px sans-serif;overflow:hidden}
+  #menu{max-width:520px;margin:auto;padding:24px;text-align:center}
+  h1{font-size:24px;margin:8px 0 6px}
+  .small{color:#999;font-size:14px;line-height:1.4}
+  button{display:block;width:100%;margin-top:14px;padding:16px;font-size:18px;border:0;
+         border-radius:10px;background:#2b6cdf;color:#fff}
+  button.alt{background:#333}
+  button:disabled{opacity:.35}
+  #angles{font:bold 30px "Courier New",monospace;margin:22px 0 4px;color:#e8e2c0}
+  #status{margin-top:10px;color:#c9b25a;min-height:20px}
+  #phone{display:none;position:fixed;top:0;left:0;width:100%;height:100%;background:#000}
+  #phone canvas{position:absolute;top:0;left:0;width:100%;height:100%}
+  #cam{position:fixed;width:2px;height:2px;opacity:.01;top:0;left:0}
+  a{color:#7ab0ff}
+</style></head>
+<body>
+<img id="cam" src="/stream.mjpg">
+<div id="menu">
+  <h1>Head tracking</h1>
+  <div class="small">The camera turns to follow your head. Look straight ahead and
+    press the trigger (or tap) at any time to re-centre.</div>
+  <div id="angles">L/R 0&deg; &nbsp; U/D 0&deg;</div>
+  <div id="servo" class="small">Checking servos...</div>
+  <button id="bHeadset" disabled>Start VR (Oculus Go)</button>
+  <button id="bPhone" class="alt">Phone in a headset (Gear VR)</button>
+  <button id="bTest" class="alt">Test: show head angles only</button>
+  <div id="status"></div>
+  <p><a href="#" id="back">&larr; Back to camera</a></p>
+</div>
+<div id="phone"><canvas id="pc"></canvas></div>
+
+<script>
+var cam = document.getElementById('cam');
+var statusEl = document.getElementById('status');
+var anglesEl = document.getElementById('angles');
+var sendServos = true;               // false in test mode
+var yaw0 = 0, pitch0 = 0, lastYaw = 0, lastPitch = 0, recentreNext = false;
+document.getElementById('back').href = 'http://' + location.hostname + ':8000/';
+
+function say(t){ statusEl.textContent = t; }
+function deg(r){ return r * 180 / Math.PI; }
+
+// ---- Head direction from an orientation quaternion (x, y, z, w) ----
+// Forward is -Z; returns [yaw right +, pitch up +] in degrees.
+function anglesFromQuat(x, y, z, w){
+  var fx = -2 * (x * z + w * y);
+  var fy = -2 * (y * z - w * x);
+  var fz = -(1 - 2 * (x * x + y * y));
+  var yaw = deg(Math.atan2(fx, -fz));
+  var pitch = deg(Math.asin(Math.max(-1, Math.min(1, fy))));
+  return [yaw, pitch];
+}
+function wrap(a){ while (a > 180) a -= 360; while (a < -180) a += 360; return a; }
+
+// ---- Send head angles to the Pi (about 20 times a second) ----
+var lastSend = 0, sending = false;
+function report(yaw, pitch){
+  if (recentreNext){ yaw0 = yaw; pitch0 = pitch; recentreNext = false; }
+  lastYaw = wrap(yaw - yaw0); lastPitch = pitch - pitch0;
+  var now = Date.now();
+  if (now - lastSend < 50 || sending) return;
+  lastSend = now;
+  anglesEl.innerHTML = 'L/R ' + Math.round(lastYaw) + '&deg; &nbsp; U/D ' + Math.round(lastPitch) + '&deg;';
+  if (!sendServos) return;
+  sending = true;
+  var x = new XMLHttpRequest();
+  x.open('POST', '/api/look');
+  x.setRequestHeader('Content-Type', 'application/json');
+  x.onloadend = function(){ sending = false; };
+  x.send(JSON.stringify({yaw: lastYaw, pitch: lastPitch}));
+}
+function recentre(){ recentreNext = true; }
+
+// ---- Servo status ----
+(function(){
+  var x = new XMLHttpRequest();
+  x.open('GET', '/api/servo');
+  x.onload = function(){
+    try {
+      var r = JSON.parse(x.responseText);
+      document.getElementById('servo').textContent = r.enabled
+        ? 'Servos ready' : 'Servos not set up yet - head angles still work';
+    } catch(e) {}
+  };
+  x.send();
+})();
+
+// =================== WebGL picture drawing (shared) ===================
+var gl, prog, tex, buf;
+function setupGL(canvas, opts){
+  gl = canvas.getContext('webgl', opts);
+  var vs = 'attribute vec2 p; varying vec2 uv; uniform vec2 s;' +
+           'void main(){ uv = vec2(p.x*0.5+0.5, 0.5-p.y*0.5); gl_Position = vec4(p*s, 0.0, 1.0); }';
+  var fs = 'precision mediump float; varying vec2 uv; uniform sampler2D t;' +
+           'void main(){ gl_FragColor = texture2D(t, uv); }';
+  function sh(type, src){ var o = gl.createShader(type); gl.shaderSource(o, src); gl.compileShader(o); return o; }
+  prog = gl.createProgram();
+  gl.attachShader(prog, sh(gl.VERTEX_SHADER, vs));
+  gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, fs));
+  gl.linkProgram(prog);
+  buf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+  tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+}
+// The picture is copied into a small canvas first, so test mode can write
+// the head angles on top of it (visible inside the headset).
+var frameCanvas = document.createElement('canvas');
+frameCanvas.width = 640; frameCanvas.height = 480;
+var fctx = frameCanvas.getContext('2d');
+function uploadFrame(){
+  if (!cam.naturalWidth) return;
+  try { fctx.drawImage(cam, 0, 0, 640, 480); } catch(e) { return; }
+  if (!sendServos){
+    fctx.fillStyle = 'rgba(0,0,0,0.6)'; fctx.fillRect(0, 400, 640, 80);
+    fctx.fillStyle = '#e8e2c0'; fctx.font = 'bold 36px Courier New, monospace';
+    fctx.textAlign = 'center';
+    fctx.fillText('L/R ' + Math.round(lastYaw) + '\u00b0   U/D ' + Math.round(lastPitch) + '\u00b0', 320, 452);
+  }
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  try { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, frameCanvas); } catch(e) {}
+}
+// Draw the camera picture in the middle of one eye's view (fixed to your face)
+function drawEye(x, y, w, h){
+  gl.viewport(x, y, w, h);
+  gl.useProgram(prog);
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  var loc = gl.getAttribLocation(prog, 'p');
+  gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+  var sx = 0.8, sy = sx * (w / h) * 3 / 4;        // keep the picture 4:3
+  if (sy > 0.8){ sy = 0.8; sx = sy * (h / w) * 4 / 3; }
+  gl.uniform2f(gl.getUniformLocation(prog, 's'), sx, sy);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+}
+
+// =================== Oculus Go: WebXR, or older WebVR ===================
+var vrDisplay = null;
+function headsetSupported(cb){
+  if (navigator.xr && navigator.xr.isSessionSupported){
+    navigator.xr.isSessionSupported('immersive-vr').then(function(ok){
+      cb(ok ? 'xr' : null);
+    }).catch(function(){ cb(null); });
+  } else if (navigator.getVRDisplays){
+    navigator.getVRDisplays().then(function(d){
+      if (d.length){ vrDisplay = d[0]; cb('webvr'); } else cb(null);
+    }).catch(function(){ cb(null); });
+  } else cb(null);
+}
+
+function startXR(){
+  var canvas = document.createElement('canvas');
+  setupGL(canvas, {xrCompatible: true});
+  navigator.xr.requestSession('immersive-vr').then(function(session){
+    session.updateRenderState({baseLayer: new XRWebGLLayer(session, gl)});
+    session.addEventListener('select', recentre);
+    session.addEventListener('end', function(){ say('VR ended'); });
+    session.requestReferenceSpace('local').then(function(space){
+      recentre();
+      session.requestAnimationFrame(function frame(t, f){
+        session.requestAnimationFrame(frame);
+        var pose = f.getViewerPose(space);
+        var layer = session.renderState.baseLayer;
+        gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
+        gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+        if (!pose) return;
+        var o = pose.transform.orientation;
+        var a = anglesFromQuat(o.x, o.y, o.z, o.w);
+        report(a[0], a[1]);
+        uploadFrame();
+        for (var i = 0; i < pose.views.length; i++){
+          var v = layer.getViewport(pose.views[i]);
+          drawEye(v.x, v.y, v.width, v.height);
+        }
+      });
+    });
+  }).catch(function(e){ say('Could not start VR: ' + e.message); });
+}
+
+function startWebVR(){
+  var canvas = document.createElement('canvas');
+  var le = vrDisplay.getEyeParameters('left'), re = vrDisplay.getEyeParameters('right');
+  canvas.width = le.renderWidth + re.renderWidth;
+  canvas.height = Math.max(le.renderHeight, re.renderHeight);
+  document.body.appendChild(canvas);
+  setupGL(canvas, {});
+  var fd = new VRFrameData();
+  window.addEventListener('vrdisplayactivate', recentre);
+  canvas.addEventListener('click', recentre);
+  vrDisplay.requestPresent([{source: canvas}]).then(function(){
+    recentre();
+    vrDisplay.requestAnimationFrame(function frame(){
+      vrDisplay.requestAnimationFrame(frame);
+      vrDisplay.getFrameData(fd);
+      var o = fd.pose && fd.pose.orientation;
+      if (o) { var a = anglesFromQuat(o[0], o[1], o[2], o[3]); report(a[0], a[1]); }
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+      uploadFrame();
+      var hw = canvas.width / 2;
+      drawEye(0, 0, hw, canvas.height);
+      drawEye(hw, 0, hw, canvas.height);
+      vrDisplay.submitFrame();
+    });
+  }).catch(function(e){ say('Could not start VR: ' + e.message); });
+}
+
+// =================== Phone in a headset (motion sensors) ===================
+// Same maths as three.js DeviceOrientationControls
+function qMul(a, b){
+  return [a[3]*b[0] + a[0]*b[3] + a[1]*b[2] - a[2]*b[1],
+          a[3]*b[1] - a[0]*b[2] + a[1]*b[3] + a[2]*b[0],
+          a[3]*b[2] + a[0]*b[1] - a[1]*b[0] + a[2]*b[3],
+          a[3]*b[3] - a[0]*b[0] - a[1]*b[1] - a[2]*b[2]];
+}
+function phoneQuat(alpha, beta, gamma, orient){
+  var X = beta / 2, Y = alpha / 2, Z = -gamma / 2;       // Euler order YXZ
+  var c1 = Math.cos(X), c2 = Math.cos(Y), c3 = Math.cos(Z);
+  var s1 = Math.sin(X), s2 = Math.sin(Y), s3 = Math.sin(Z);
+  var q = [s1*c2*c3 + c1*s2*s3, c1*s2*c3 - s1*c2*s3, c1*c2*s3 - s1*s2*c3, c1*c2*c3 + s1*s2*s3];
+  q = qMul(q, [-Math.SQRT1_2, 0, 0, Math.SQRT1_2]);      // camera looks out of the back
+  var h = -orient / 2;
+  return qMul(q, [0, 0, Math.sin(h), Math.cos(h)]);       // allow for landscape
+}
+function startPhone(){
+  var box = document.getElementById('phone'), pc = document.getElementById('pc');
+  box.style.display = 'block';
+  var ctx = pc.getContext('2d');
+  function size(){ pc.width = window.innerWidth; pc.height = window.innerHeight; }
+  size(); window.addEventListener('resize', size);
+  box.addEventListener('click', function(){
+    recentre();
+    var el = document.documentElement;
+    (el.requestFullscreen || el.webkitRequestFullscreen || function(){}).call(el);
+    if (screen.orientation && screen.orientation.lock) screen.orientation.lock('landscape').catch(function(){});
+  });
+  window.addEventListener('deviceorientation', function(e){
+    if (e.alpha === null) return;
+    var o = (screen.orientation ? screen.orientation.angle : window.orientation) || 0;
+    var r = Math.PI / 180;
+    var q = phoneQuat(e.alpha * r, e.beta * r, e.gamma * r, o * r);
+    var a = anglesFromQuat(q[0], q[1], q[2], q[3]);
+    report(a[0], a[1]);
+  });
+  recentre();
+  (function draw(){
+    requestAnimationFrame(draw);
+    ctx.fillStyle = '#000'; ctx.fillRect(0, 0, pc.width, pc.height);
+    if (!cam.naturalWidth) return;
+    var hw = pc.width / 2, w = hw * 0.9, h = w * 3 / 4;
+    if (h > pc.height * 0.9){ h = pc.height * 0.9; w = h * 4 / 3; }
+    var y = (pc.height - h) / 2;
+    try {
+      ctx.drawImage(cam, (hw - w) / 2, y, w, h);
+      ctx.drawImage(cam, hw + (hw - w) / 2, y, w, h);
+    } catch(e) {}
+  })();
+}
+
+// =================== Buttons ===================
+var mode = null;
+headsetSupported(function(m){
+  mode = m;
+  var b = document.getElementById('bHeadset');
+  if (m){ b.disabled = false; }
+  else {
+    b.textContent = 'VR mode not available in this browser';
+    if (!window.isSecureContext) say('Open this page with https:// for VR mode');
+  }
+});
+document.getElementById('bHeadset').onclick = function(){
+  sendServos = true;
+  if (mode === 'xr') startXR(); else if (mode === 'webvr') startWebVR();
+};
+document.getElementById('bPhone').onclick = function(){ sendServos = true; startPhone(); };
+document.getElementById('bTest').onclick = function(){
+  sendServos = false;
+  say('Test mode: servos are not moved');
+  if (mode === 'xr') startXR(); else if (mode === 'webvr') startWebVR(); else startPhone();
+};
 </script>
 </body></html>
 """
@@ -880,6 +1297,12 @@ class StreamingHandler(server.BaseHTTPRequestHandler):
             self._send(NORMAL_PAGE)
         elif path == "/vr":
             self._send(VR_PAGE)
+        elif path == "/look":
+            self._send(LOOK_PAGE)
+        elif path == "/api/servo":
+            self._json({"enabled": servos.enabled,
+                        "pan": round(servos.current[0], 1),
+                        "tilt": round(servos.current[1], 1)})
         elif path == "/settings":
             self._send(SETTINGS_PAGE.replace("__HOTSPOT__", HOTSPOT_SSID))
         elif path == "/api/zoom":
@@ -915,6 +1338,12 @@ class StreamingHandler(server.BaseHTTPRequestHandler):
             else:
                 return self._json({"ok": False, "error": "unknown mode"}, 400)
             self._json({"ok": True})
+        elif self.path == "/api/look":
+            try:
+                servos.look(body.get("yaw", 0), body.get("pitch", 0))
+                self._json({"ok": True})
+            except (TypeError, ValueError):
+                self._json({"ok": False}, 400)
         elif self.path == "/api/zoom":
             try:
                 self._json({"zoom": set_zoom(body.get("zoom", 1)), "max": ZOOM_MAX})
@@ -974,6 +1403,27 @@ class StreamingServer(socketserver.ThreadingMixIn, server.HTTPServer):
         super().handle_error(request, client_address)
 
 
+class SecureServer(StreamingServer):
+    """Same pages over https; the encryption handshake runs in each request's thread."""
+
+    def __init__(self, addr, handler, ctx):
+        super().__init__(addr, handler)
+        self.ctx = ctx
+
+    def finish_request(self, request, client_address):
+        try:
+            request = self.ctx.wrap_socket(request, server_side=True)
+        except (ssl.SSLError, OSError):
+            return
+        try:
+            self.RequestHandlerClass(request, client_address, self)
+        finally:
+            try:
+                request.close()
+            except OSError:
+                pass
+
+
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
@@ -994,6 +1444,15 @@ if __name__ == "__main__":
 
     output = StreamingOutput()
     picam2.start_recording(MJPEGEncoder(), FileOutput(output), quality=QUALITY)
+
+    servos.start()
+
+    try:
+        httpsd = SecureServer(("", SECURE_PORT), StreamingHandler, make_ssl_context())
+        threading.Thread(target=httpsd.serve_forever, daemon=True).start()
+        logging.info("Secure pages on port %d", SECURE_PORT)
+    except Exception as e:
+        logging.info("https not available: %s", e)
 
     try:
         httpd = StreamingServer(("", PORT), StreamingHandler)
