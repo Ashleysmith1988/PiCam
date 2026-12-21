@@ -799,7 +799,16 @@ LOOK_PAGE = """<!DOCTYPE html>
 <html><head><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>PiCam - Head tracking</title>
 <style>
-  html,body{margin:0;height:100%;background:#111;color:#eee;font:16px sans-serif;overflow:hidden}
+  html,body{margin:0;background:#111;color:#eee;font:16px sans-serif}
+  html{height:100%;overflow-y:scroll}
+  body{min-height:100%}
+  #menu{padding-bottom:40px}
+  /* A wide, easy-to-grab scroll bar for the headset pointer */
+  ::-webkit-scrollbar{width:22px}
+  ::-webkit-scrollbar-track{background:#1d1d1d}
+  ::-webkit-scrollbar-thumb{background:#666;border-radius:11px;border:4px solid #1d1d1d}
+  ::-webkit-scrollbar-thumb:hover{background:#c9b25a}
+  body.locked{overflow:hidden}
   #menu{max-width:520px;margin:auto;padding:24px;text-align:center}
   h1{font-size:24px;margin:8px 0 6px}
   .small{color:#999;font-size:14px;line-height:1.4}
@@ -1256,6 +1265,7 @@ function phoneQuat(alpha, beta, gamma, orient){
 function startPhone(){
   var box = document.getElementById('phone'), pc = document.getElementById('pc');
   box.style.display = 'block';
+  document.documentElement.style.overflow = 'hidden';   // no scrolling behind the view
   var ctx = pc.getContext('2d');
   function size(){ pc.width = window.innerWidth; pc.height = window.innerHeight; }
   size(); window.addEventListener('resize', size);
