@@ -607,8 +607,13 @@ NORMAL_PAGE = """<!DOCTYPE html>
 </div>
 
 <script>
-  // Head tracking needs the secure (https) version of the page
-  document.getElementById('lookLink').href = 'https://' + location.hostname + ':8443/look';
+  // Head tracking needs the secure (https) version of the page, and starts
+  // in the same overlay mode as this page
+  function updateLookLink(){
+    document.getElementById('lookLink').href = 'https://' + location.hostname + ':8443/look' +
+      '?view=' + state.view + '&hud=' + (state.hud ? 1 : 0) + '&film=' + (state.film ? 1 : 0) +
+      '&zoom=' + (state.zoom || 1.5);
+  }
 
   // ---- Keep the picture 4:3 and as large as the screen allows ----
   var stage = document.getElementById('stage');
@@ -693,7 +698,7 @@ NORMAL_PAGE = """<!DOCTYPE html>
   // ---- Saved settings (kept per device; falls back to defaults) ----
   var state = {view:'driver', hud:true, film:true};
   try { var s = JSON.parse(localStorage.getItem('picamOverlay')); if (s) state = s; } catch(e) {}
-  function save(){ try { localStorage.setItem('picamOverlay', JSON.stringify(state)); } catch(e) {} }
+  function save(){ try { localStorage.setItem('picamOverlay', JSON.stringify(state)); } catch(e) {} updateLookLink(); }
 
   function apply(){
     document.getElementById('driver').classList.toggle('hidden', state.view !== 'driver');
@@ -719,6 +724,7 @@ NORMAL_PAGE = """<!DOCTYPE html>
     });
   });
   apply();
+  updateLookLink();
   document.getElementById('zin').addEventListener('click', function(ev){ ev.stopPropagation(); stepZoom(1); });
   document.getElementById('zout').addEventListener('click', function(ev){ ev.stopPropagation(); stepZoom(-1); });
 
@@ -812,6 +818,11 @@ LOOK_PAGE = """<!DOCTYPE html>
         text-decoration:none}
   .backbtn:hover,.backbtn:focus,.backbtn:active{background:#7a6a2a;border-color:#e8d27a}
   #menu{padding-top:70px}
+  #modes{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-top:16px}
+  #modes button{margin:0;padding:12px 0;font:bold 15px sans-serif;background:#000;
+        border:2px solid #777;border-radius:8px}
+  #modes button.on{background:#7a6a2a;border-color:#c9b25a}
+  #modes button:hover{border-color:#e8d27a}
 </style></head>
 <body>
 <img id="cam" src="/stream.mjpg">
@@ -820,7 +831,13 @@ LOOK_PAGE = """<!DOCTYPE html>
   <h1>Head tracking</h1>
   <div class="small">The camera turns to follow your head. Look straight ahead and
     press the trigger (or tap) at any time to re-centre.<br>
+    <b>Change view in VR:</b> press the trigger twice quickly (or double-tap).<br>
     <b>To leave VR:</b> hold the trigger for 2 seconds, or press the controller's Back button.</div>
+  <div id="modes">
+    <button data-view="driver">DRIVER</button><button data-view="gunner">GUNNER</button>
+    <button data-view="binos">BINOS</button><button data-view="clear">CLEAR</button>
+    <button data-toggle="hud">HUD</button><button data-toggle="film">FILM</button>
+  </div>
   <div id="angles">L/R 0&deg; &nbsp; U/D 0&deg;</div>
   <div id="servo" class="small">Checking servos...</div>
   <button id="bHeadset" disabled>Start VR (Oculus Go)</button>
@@ -912,20 +929,170 @@ function setupGL(canvas, opts){
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
 }
-// The picture is copied into a small canvas first, so test mode can write
-// the head angles on top of it (visible inside the headset).
+// =================== Overlays inside head tracking ===================
+// Starts with the mode chosen on the camera page (passed in the link).
+var ov = {view: 'driver', hud: true, film: true, zoom: 1.5};
+(function(){
+  var q = location.search.replace(/^\\?/, '').split('&');
+  for (var i = 0; i < q.length; i++){
+    var kv = q[i].split('=');
+    if (kv[0] === 'view' && /^(driver|gunner|binos|clear)$/.test(kv[1])) ov.view = kv[1];
+    if (kv[0] === 'hud') ov.hud = kv[1] === '1';
+    if (kv[0] === 'film') ov.film = kv[1] === '1';
+    if (kv[0] === 'zoom' && parseFloat(kv[1])) ov.zoom = parseFloat(kv[1]);
+  }
+})();
+var VIEWS = ['driver', 'gunner', 'binos', 'clear'];
+var modeBanner = '', modeBannerUntil = 0;
+
+function setZoomForView(){
+  var x = new XMLHttpRequest();
+  x.open('POST', '/api/zoom');
+  x.setRequestHeader('Content-Type', 'application/json');
+  x.send(JSON.stringify({zoom: ov.view === 'binos' ? ov.zoom : 1}));
+}
+function showModeButtons(){
+  var bs = document.querySelectorAll('#modes button');
+  for (var i = 0; i < bs.length; i++){
+    var b = bs[i], on = b.getAttribute('data-view') ? b.getAttribute('data-view') === ov.view
+                                                    : ov[b.getAttribute('data-toggle')];
+    b.className = on ? 'on' : '';
+  }
+}
+function nextView(){
+  ov.view = VIEWS[(VIEWS.indexOf(ov.view) + 1) % VIEWS.length];
+  modeBanner = ov.view.toUpperCase(); modeBannerUntil = Date.now() + 1500;
+  setZoomForView(); showModeButtons();
+}
+
+// Layers that never change are drawn once into their own canvases
+function layer(){ var c = document.createElement('canvas'); c.width = 640; c.height = 480; return c; }
+var L = {};
+(function buildLayers(){
+  var c, x;
+  // Driver: armour plate with a glass vision slit
+  c = L.driver = layer(); x = c.getContext('2d');
+  x.fillStyle = '#15150f'; x.beginPath(); x.rect(0, 0, 640, 480);
+  x.rect(64, 158, 512, 134); x.fill('evenodd');
+  x.fillStyle = 'rgba(55,75,45,0.25)'; x.fillRect(64, 158, 512, 134);
+  x.strokeStyle = '#3a3a30'; x.lineWidth = 5; x.strokeRect(64, 158, 512, 134);
+  x.fillStyle = '#4a4a3e';
+  for (var ry = 40; ry < 480; ry += 64) for (var rx = 40; rx < 640; rx += 64)
+    if (ry < 150 || ry > 300) { x.beginPath(); x.arc(rx, ry, 4, 0, 7); x.fill(); }
+  x.fillStyle = '#8a8a70'; x.font = '16px Courier New, monospace'; x.textAlign = 'center';
+  x.fillText('F A H R E R S E H K L A P P E', 320, 322);
+
+  // Gunner: round sight and TZF 9b aiming marks
+  c = L.gunner = layer(); x = c.getContext('2d');
+  x.fillStyle = '#050505'; x.beginPath(); x.rect(0, 0, 640, 480);
+  x.arc(320, 240, 205, 0, Math.PI * 2, true); x.fill('evenodd');
+  x.strokeStyle = '#000'; x.lineWidth = 3.5; x.lineJoin = 'miter';
+  function tri(cx, h, w){ x.beginPath(); x.moveTo(cx - w, 281.6); x.lineTo(cx, 281.6 - h); x.lineTo(cx + w, 281.6); x.stroke(); }
+  tri(320, 41.6, 19.2);
+  [-64, 64, -128, 128].forEach(function(d){ tri(320 + d, 20.8, 9.6); });
+  x.beginPath(); x.moveTo(320, 297.6); x.lineTo(320, 371.2); x.stroke();
+  x.lineWidth = 2.4;
+  x.beginPath(); x.moveTo(264, 112); x.lineTo(264, 208); x.stroke();
+  [112, 136, 160, 184, 208].forEach(function(y, i){
+    var w = i % 2 ? 6.4 : 9.6; x.beginPath(); x.moveTo(264 - w, y); x.lineTo(264 + w, y); x.stroke();
+  });
+  x.fillStyle = '#000'; x.font = '14px Courier New, monospace';
+  x.fillText('20', 280, 117); x.fillText('10', 280, 165); x.fillText('0', 280, 213);
+  x.fillText('TZF 9b', 290, 400);
+
+  // Binoculars: two soft-edged eyepieces and range scale
+  var m = layer(), mx = m.getContext('2d');
+  mx.fillStyle = '#060606'; mx.fillRect(0, 0, 640, 480);
+  mx.globalCompositeOperation = 'destination-out';
+  mx.beginPath(); mx.arc(237, 240, 160, 0, 7); mx.arc(403, 240, 160, 0, 7); mx.fill();
+  c = L.binos = layer(); x = c.getContext('2d');
+  try { x.filter = 'blur(9px)'; } catch(e) {}
+  x.drawImage(m, 0, 0); x.filter = 'none';
+  x.strokeStyle = '#000'; x.lineWidth = 2.6;
+  x.beginPath(); x.moveTo(208, 240); x.lineTo(432, 240); x.stroke();
+  [208, 230, 253, 275, 298, 342, 365, 387, 410, 432].forEach(function(px, i){
+    var h = i % 2 ? 5 : 8; x.beginPath(); x.moveTo(px, 240 - h); x.lineTo(px, 240 + h); x.stroke();
+  });
+  x.lineWidth = 3.2; x.beginPath(); x.moveTo(309, 240); x.lineTo(320, 224); x.lineTo(331, 240); x.stroke();
+  x.lineWidth = 2.6; x.beginPath(); x.moveTo(320, 256); x.lineTo(320, 320); x.stroke();
+  [272, 288, 304].forEach(function(y){ x.beginPath(); x.moveTo(312, y); x.lineTo(328, y); x.stroke(); });
+  x.fillStyle = '#9a9478'; x.font = '16px Courier New, monospace'; x.textAlign = 'center';
+  x.fillText('DF 6x30', 320, 430);
+
+  // Film: darkened corners, plus a grain tile
+  c = L.vignette = layer(); x = c.getContext('2d');
+  var g = x.createRadialGradient(320, 240, 200, 320, 240, 420);
+  g.addColorStop(0, 'rgba(0,0,0,0)'); g.addColorStop(1, 'rgba(0,0,0,0.75)');
+  x.fillStyle = g; x.fillRect(0, 0, 640, 480);
+  c = L.grain = document.createElement('canvas'); c.width = 160; c.height = 120;
+  x = c.getContext('2d'); var id = x.createImageData(160, 120);
+  for (var i = 0; i < id.data.length; i += 4){
+    var v = Math.random() * 255 | 0; id.data[i] = id.data[i+1] = id.data[i+2] = v; id.data[i+3] = 255;
+  }
+  x.putImageData(id, 0, 0);
+})();
+
+function pad2(n){ return (n < 10 ? '0' : '') + n; }
+function drawOverlays(c){
+  if (ov.film){
+    c.globalAlpha = 0.13; c.globalCompositeOperation = 'overlay';
+    c.drawImage(L.grain, -Math.random() * 40, -Math.random() * 30, 720, 540);
+    c.globalAlpha = 1; c.globalCompositeOperation = 'source-over';
+    c.drawImage(L.vignette, 0, 0);
+  }
+  if (ov.view !== 'clear') c.drawImage(L[ov.view], 0, 0);
+  if (ov.hud){
+    c.fillStyle = '#e8e2c0'; c.font = 'bold 20px Courier New, monospace';
+    c.shadowColor = '#000'; c.shadowBlur = 4;
+    c.textAlign = 'center'; c.fillText('PZKPFW VI \u00b7 TIGER', 320, 32);
+    var t = new Date();
+    c.textAlign = 'right';
+    var rec = 'REC ' + pad2(t.getHours()) + ':' + pad2(t.getMinutes()) + ':' + pad2(t.getSeconds());
+    c.fillText(rec, 620, 462);
+    if (t.getMilliseconds() < 500){
+      c.fillStyle = '#e03030'; c.beginPath();
+      c.arc(620 - c.measureText(rec).width - 14, 455, 6, 0, 7); c.fill();
+    }
+    c.shadowBlur = 0;
+  }
+  if (Date.now() < modeBannerUntil){
+    c.fillStyle = 'rgba(0,0,0,0.6)'; c.fillRect(220, 60, 200, 46);
+    c.fillStyle = '#e8d27a'; c.font = 'bold 28px Courier New, monospace'; c.textAlign = 'center';
+    c.fillText(modeBanner, 320, 93);
+  }
+}
+
+// Trigger / tap: one press re-centres, two quick presses change the view
+var lastPress = 0;
+function pressed(){
+  var now = Date.now();
+  if (now - lastPress < 400){ nextView(); lastPress = 0; }
+  else { recentre(); lastPress = now; }
+}
+
+// The picture is copied into a small canvas first, so the overlays (and the
+// head angles in test mode) are drawn on top of it inside the headset.
 var frameCanvas = document.createElement('canvas');
 frameCanvas.width = 640; frameCanvas.height = 480;
 var fctx = frameCanvas.getContext('2d');
-function uploadFrame(){
-  if (!cam.naturalWidth) return;
-  try { fctx.drawImage(cam, 0, 0, 640, 480); } catch(e) { return; }
+function composeFrame(){
+  if (!cam.naturalWidth) return false;
+  try {
+    if (ov.film) fctx.filter = 'sepia(.45) contrast(1.15) saturate(.7) brightness(.95)';
+    fctx.drawImage(cam, 0, 0, 640, 480);
+    fctx.filter = 'none';
+  } catch(e) { return false; }
+  drawOverlays(fctx);
   if (!sendServos){
     fctx.fillStyle = 'rgba(0,0,0,0.6)'; fctx.fillRect(0, 400, 640, 80);
     fctx.fillStyle = '#e8e2c0'; fctx.font = 'bold 36px Courier New, monospace';
     fctx.textAlign = 'center';
     fctx.fillText('L/R ' + Math.round(lastYaw) + '\u00b0   U/D ' + Math.round(lastPitch) + '\u00b0', 320, 452);
   }
+  return true;
+}
+function uploadFrame(){
+  if (!composeFrame()) return;
   gl.bindTexture(gl.TEXTURE_2D, tex);
   try { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, frameCanvas); } catch(e) {}
 }
@@ -965,7 +1132,7 @@ function startXR(){
     var pressStart = 0;
     session.addEventListener('selectstart', function(){ pressStart = Date.now(); });
     session.addEventListener('selectend', function(){
-      if (pressStart) recentre();        // short press (a long hold has already left VR)
+      if (pressStart) pressed();         // short press (a long hold has already left VR)
       pressStart = 0;
     });
     session.addEventListener('end', function(){ say('VR ended'); });
@@ -1003,7 +1170,7 @@ function startWebVR(){
   setupGL(canvas, {});
   var fd = new VRFrameData();
   window.addEventListener('vrdisplayactivate', recentre);
-  canvas.addEventListener('click', recentre);
+  canvas.addEventListener('click', pressed);
   vrDisplay.requestPresent([{source: canvas}]).then(function(){
     recentre();
     vrDisplay.requestAnimationFrame(function frame(){
@@ -1060,7 +1227,7 @@ function startPhone(){
   wakeBack();
   box.addEventListener('click', function(){
     wakeBack();
-    recentre();
+    pressed();
     var el = document.documentElement;
     (el.requestFullscreen || el.webkitRequestFullscreen || function(){}).call(el);
     if (screen.orientation && screen.orientation.lock) screen.orientation.lock('landscape').catch(function(){});
@@ -1077,18 +1244,27 @@ function startPhone(){
   (function draw(){
     requestAnimationFrame(draw);
     ctx.fillStyle = '#000'; ctx.fillRect(0, 0, pc.width, pc.height);
-    if (!cam.naturalWidth) return;
+    if (!composeFrame()) return;
     var hw = pc.width / 2, w = hw * 0.9, h = w * 3 / 4;
     if (h > pc.height * 0.9){ h = pc.height * 0.9; w = h * 4 / 3; }
     var y = (pc.height - h) / 2;
     try {
-      ctx.drawImage(cam, (hw - w) / 2, y, w, h);
-      ctx.drawImage(cam, hw + (hw - w) / 2, y, w, h);
+      ctx.drawImage(frameCanvas, (hw - w) / 2, y, w, h);
+      ctx.drawImage(frameCanvas, hw + (hw - w) / 2, y, w, h);
     } catch(e) {}
   })();
 }
 
 // =================== Buttons ===================
+(function(){
+  var bs = document.querySelectorAll('#modes button');
+  for (var i = 0; i < bs.length; i++) bs[i].onclick = function(){
+    var v = this.getAttribute('data-view'), t = this.getAttribute('data-toggle');
+    if (v) ov.view = v; else ov[t] = !ov[t];
+    setZoomForView(); showModeButtons();
+  };
+  showModeButtons();
+})();
 var mode = null;
 headsetSupported(function(m){
   mode = m;
@@ -1351,7 +1527,7 @@ class StreamingOutput(io.BufferedIOBase):
 
 
 class StreamingHandler(server.BaseHTTPRequestHandler):
-    def _send(self, body, ctype="text/html", code=200):
+    def _send(self, body, ctype="text/html; charset=utf-8", code=200):
         data = body.encode("utf-8") if isinstance(body, str) else body
         self.send_response(code)
         self.send_header("Content-Type", ctype)
