@@ -465,7 +465,8 @@ NORMAL_PAGE = """<!DOCTYPE html>
 
   /* ---- Phone held upright: picture at the top, controls underneath ---- */
   body.portrait{align-items:flex-start}
-  body.portrait #stage{margin-top:52px}
+  body.portrait nav{left:3vw;right:3vw;gap:8px}
+  body.portrait nav a{flex:1;font-size:14px;padding:12px 2px;white-space:nowrap}
   body.portrait #controls{left:3vw;right:3vw;bottom:auto;-webkit-transform:none;transform:none;
            display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px}
   body.portrait #controls button{padding:12px 0;font-size:15px}
@@ -477,9 +478,10 @@ NORMAL_PAGE = """<!DOCTYPE html>
   /* ---- Wide screens with room at the sides: controls in the side bars ---- */
   body.side #controls{left:0;bottom:auto;top:50%;-webkit-transform:translateY(-50%);
            transform:translateY(-50%);flex-direction:column;padding:0 8px;box-sizing:border-box}
-  body.side #controls button{font-size:13px;padding:9px 2px}
-  body.side nav{flex-direction:column;align-items:flex-end}
-  body.side nav a{font-size:13px;padding:5px 8px}
+  body.side #controls{gap:10px}
+  body.side #controls button{font-size:16px;padding:14px 2px}
+  body.side nav{flex-direction:column;align-items:stretch}
+  body.side nav a{font-size:16px;padding:12px 10px}
 
   /* ---- HUD ---- */
   .hud{position:absolute;color:#e8e2c0;font-size:18px;
@@ -496,13 +498,17 @@ NORMAL_PAGE = """<!DOCTYPE html>
   /* ---- Controls (fade out after a few seconds; tap to show) ---- */
   #controls{position:fixed;bottom:10px;left:50%;transform:translateX(-50%);
             display:flex;gap:6px;transition:opacity .4s;z-index:10}
-  #controls button{font:bold 14px sans-serif;color:#ddd;background:#000a;
-            border:1px solid #666;border-radius:6px;padding:8px 12px}
+  #controls button{font:bold 16px sans-serif;color:#ddd;background:#000a;
+            border:2px solid #777;border-radius:8px;padding:12px 16px}
   #controls button.on{background:#7a6a2a;border-color:#c9b25a;color:#fff}
   #controls.faded{opacity:0;pointer-events:none}
-  nav{position:fixed;top:8px;right:8px;display:flex;gap:6px;z-index:10;transition:opacity .4s}
-  nav a{color:#fff;font:16px sans-serif;background:#0008;padding:6px 10px;
-        border-radius:6px;text-decoration:none}
+  nav{position:fixed;top:10px;right:10px;display:flex;gap:10px;z-index:10;transition:opacity .4s}
+  nav a{color:#fff;font:bold 18px sans-serif;background:#000b;padding:12px 18px;
+        border:2px solid #999;border-radius:10px;text-decoration:none;text-align:center}
+  nav a:hover,nav a:focus,nav a:active{background:#7a6a2a;border-color:#e8d27a}
+  #controls button:hover,#controls button:focus{border-color:#e8d27a;background:#3a3420}
+  #controls button.on:hover{background:#8f7d33}
+  #zoombar button:hover{border-color:#e8d27a;background:#3a3420}
   nav.faded{opacity:0;pointer-events:none}
 </style></head>
 <body>
@@ -625,17 +631,27 @@ NORMAL_PAGE = """<!DOCTYPE html>
     body.classList.toggle('side', side);
 
     // reset anything set for a previous orientation
-    controls.style.top = controls.style.width = '';
+    var nav = document.getElementById('nav');
+    controls.style.top = controls.style.width = nav.style.width = '';
+    stage.style.marginTop = '';
     zoombar.style.top = zoombar.style.right = '';
     if (portrait) {
-      var y = 52 + h + 16;
+      var top = nav.getBoundingClientRect().bottom + 10;
+      stage.style.marginTop = top + 'px';
+      var y = top + h + 16;
       controls.style.top = y + 'px';
       y += controls.offsetHeight + 18;
       zoombar.style.top = y + 'px';
       hint.style.top = (y + 90) + 'px';
     } else if (side) {
-      controls.style.width = Math.floor(Math.min(sideRoom, 140)) + 'px';
+      controls.style.width = Math.floor(Math.min(sideRoom, 150)) + 'px';
+      nav.style.width = Math.floor(Math.min(sideRoom - 20, 170)) + 'px';
       zoombar.style.right = Math.max(6, Math.round((sideRoom - 64) / 2)) + 'px';
+      // keep the zoom buttons below the top buttons on short screens
+      var navBottom = nav.getBoundingClientRect().bottom + 12;
+      var centreTop = H / 2 - 95;
+      if (centreTop < navBottom) { zoombar.style.top = navBottom + 'px'; zoombar.style.marginTop = '0'; }
+      else { zoombar.style.marginTop = ''; }
     }
 
     // Text sizes follow the picture size; short title on small screens
@@ -806,7 +822,10 @@ LOOK_PAGE = """<!DOCTYPE html>
   <div id="status"></div>
   <p><a href="#" id="back">&larr; Back to camera</a></p>
 </div>
-<div id="phone"><canvas id="pc"></canvas></div>
+<div id="phone"><canvas id="pc"></canvas>
+  <a id="phoneBack" href="#" style="position:absolute;top:10px;left:10px;z-index:5;color:#fff;
+     font:bold 18px sans-serif;background:#000b;padding:12px 18px;border:2px solid #999;
+     border-radius:10px;text-decoration:none">&larr; Back</a></div>
 
 <script>
 var cam = document.getElementById('cam');
@@ -1012,7 +1031,21 @@ function startPhone(){
   var ctx = pc.getContext('2d');
   function size(){ pc.width = window.innerWidth; pc.height = window.innerHeight; }
   size(); window.addEventListener('resize', size);
+  var pb = document.getElementById('phoneBack'), pbTimer;
+  function wakeBack(){
+    pb.style.opacity = 1; pb.style.pointerEvents = 'auto';
+    clearTimeout(pbTimer);
+    pbTimer = setTimeout(function(){ pb.style.opacity = 0; pb.style.pointerEvents = 'none'; }, 4000);
+  }
+  pb.addEventListener('click', function(ev){
+    ev.preventDefault(); ev.stopPropagation();
+    var exit = document.exitFullscreen || document.webkitExitFullscreen;
+    if (document.fullscreenElement || document.webkitFullscreenElement) { try { exit.call(document); } catch(e) {} }
+    location.reload();                   // back to the head-tracking menu
+  });
+  wakeBack();
   box.addEventListener('click', function(){
+    wakeBack();
     recentre();
     var el = document.documentElement;
     (el.requestFullscreen || el.webkitRequestFullscreen || function(){}).call(el);
@@ -1076,6 +1109,11 @@ VR_PAGE = """<!DOCTYPE html>
   .eye img,.eye canvas{max-width:100%;max-height:100%}
   #hint{position:fixed;bottom:10px;width:100%;text-align:center;
         color:#aaa;font:14px sans-serif}
+  .back{position:fixed;top:10px;left:10px;z-index:10;color:#fff;font:bold 18px sans-serif;
+        background:#000b;padding:12px 18px;border:2px solid #999;border-radius:10px;
+        text-decoration:none;transition:opacity .4s}
+  .back:hover,.back:focus,.back:active{background:#7a6a2a;border-color:#e8d27a}
+  .back.faded{opacity:0;pointer-events:none}
 </style></head>
 <body>
 <div id="wrap">
@@ -1083,7 +1121,26 @@ VR_PAGE = """<!DOCTYPE html>
   <div class="eye"><canvas id="right"></canvas></div>
 </div>
 <div id="hint">Rotate to landscape, then tap to go full screen</div>
+<a id="back" class="back" href="/">&larr; Back</a>
 <script>
+  // Back: leave full screen, then return to the camera page
+  const back = document.getElementById('back');
+  back.addEventListener('click', (ev) => {
+    ev.preventDefault(); ev.stopPropagation();
+    const exit = document.exitFullscreen || document.webkitExitFullscreen;
+    if (document.fullscreenElement || document.webkitFullscreenElement) {
+      try { exit.call(document); } catch(e) {}
+    }
+    location.href = '/';
+  });
+  // The button fades after 4 seconds so it isn't in view; tap to bring it back
+  let fadeTimer;
+  function wake(){
+    back.classList.remove('faded');
+    clearTimeout(fadeTimer);
+    fadeTimer = setTimeout(() => back.classList.add('faded'), 4000);
+  }
+  wake();
   const img = document.getElementById('src');
   const cv  = document.getElementById('right');
   const ctx = cv.getContext('2d');
@@ -1103,6 +1160,7 @@ VR_PAGE = """<!DOCTYPE html>
     if (screen.orientation && screen.orientation.lock)
       screen.orientation.lock('landscape').catch(()=>{});
     document.getElementById('hint').style.display = 'none';
+    wake();
   });
 </script>
 </body></html>
