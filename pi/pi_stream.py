@@ -807,20 +807,26 @@ LOOK_PAGE = """<!DOCTYPE html>
   #phone canvas{position:absolute;top:0;left:0;width:100%;height:100%}
   #cam{position:fixed;width:2px;height:2px;opacity:.01;top:0;left:0}
   a{color:#7ab0ff}
+  .backbtn{position:fixed;top:10px;left:10px;z-index:10;color:#fff;font:bold 18px sans-serif;
+        background:#000b;padding:12px 18px;border:2px solid #999;border-radius:10px;
+        text-decoration:none}
+  .backbtn:hover,.backbtn:focus,.backbtn:active{background:#7a6a2a;border-color:#e8d27a}
+  #menu{padding-top:70px}
 </style></head>
 <body>
 <img id="cam" src="/stream.mjpg">
+<a id="back" class="backbtn" href="#">&larr; Back</a>
 <div id="menu">
   <h1>Head tracking</h1>
   <div class="small">The camera turns to follow your head. Look straight ahead and
-    press the trigger (or tap) at any time to re-centre.</div>
+    press the trigger (or tap) at any time to re-centre.<br>
+    <b>To leave VR:</b> hold the trigger for 2 seconds, or press the controller's Back button.</div>
   <div id="angles">L/R 0&deg; &nbsp; U/D 0&deg;</div>
   <div id="servo" class="small">Checking servos...</div>
   <button id="bHeadset" disabled>Start VR (Oculus Go)</button>
   <button id="bPhone" class="alt">Phone in a headset (Gear VR)</button>
   <button id="bTest" class="alt">Test: show head angles only</button>
   <div id="status"></div>
-  <p><a href="#" id="back">&larr; Back to camera</a></p>
 </div>
 <div id="phone"><canvas id="pc"></canvas>
   <a id="phoneBack" href="#" style="position:absolute;top:10px;left:10px;z-index:5;color:#fff;
@@ -956,11 +962,19 @@ function startXR(){
   setupGL(canvas, {xrCompatible: true});
   navigator.xr.requestSession('immersive-vr').then(function(session){
     session.updateRenderState({baseLayer: new XRWebGLLayer(session, gl)});
-    session.addEventListener('select', recentre);
+    var pressStart = 0;
+    session.addEventListener('selectstart', function(){ pressStart = Date.now(); });
+    session.addEventListener('selectend', function(){
+      if (pressStart) recentre();        // short press (a long hold has already left VR)
+      pressStart = 0;
+    });
     session.addEventListener('end', function(){ say('VR ended'); });
     session.requestReferenceSpace('local').then(function(space){
       recentre();
       session.requestAnimationFrame(function frame(t, f){
+        if (pressStart && Date.now() - pressStart >= 2000){   // trigger held: leave VR
+          pressStart = 0; session.end(); return;
+        }
         session.requestAnimationFrame(frame);
         var pose = f.getViewerPose(space);
         var layer = session.renderState.baseLayer;
