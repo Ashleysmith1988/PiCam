@@ -53,6 +53,12 @@ PAN_TRIM = 0                 # nudge (degrees) if "straight ahead" is a bit off
 TILT_TRIM = 0
 SERVO_SPEED = 400            # fastest servo movement, degrees per second
 
+# ---- Fire mechanism: a pin that goes high briefly to fire a BB --------------
+FIRE_PIN = 17                # GPIO17 = physical pin 11
+FIRE_PULSE = 0.15            # seconds the pin stays high for one shot
+FIRE_COOLDOWN = 1.0          # minimum seconds between shots
+FIRE_ARM_TIMEOUT = 60        # back to SAFE after this many seconds with no headset
+
 # ---- Network settings -------------------------------------------------------
 HOTSPOT_CON = "Hotspot"      # NetworkManager connection name
 HOTSPOT_SSID = "PiCam"
@@ -373,6 +379,76 @@ class Servos:
 
 
 servos = Servos()
+
+
+# ============================== Fire mechanism ===============================
+class FireControl:
+    """Pulses FIRE_PIN high to fire. Starts SAFE; must be ARMED from the
+    head-tracking menu, and returns to SAFE if the headset goes quiet."""
+
+    def __init__(self):
+        self.armed = False
+        self.armed_at = 0.0
+        self.last_shot = 0.0
+        self.method = None
+        self.device = None
+        self.lock = threading.Lock()
+
+    def start(self):
+        if shutil.which("pinctrl"):
+            self.method = "pinctrl"
+        else:
+            try:
+                from gpiozero import DigitalOutputDevice
+                self.device = DigitalOutputDevice(FIRE_PIN, initial_value=False)
+                self.method = "gpiozero"
+            except Exception as e:
+                logging.info("Fire: no way to drive GPIO%d (%s)", FIRE_PIN, e)
+                return
+        self._set(False)
+        logging.info("Fire control ready on GPIO%d (SAFE)", FIRE_PIN)
+
+    def _set(self, on):
+        if self.method == "pinctrl":
+            subprocess.run(["pinctrl", "set", str(FIRE_PIN), "op", "dh" if on else "dl"],
+                           check=False, timeout=3, capture_output=True)
+        elif self.method == "gpiozero":
+            self.device.value = 1 if on else 0
+
+    def is_armed(self):
+        if self.armed and time.time() - max(servos.last_input, self.armed_at) > FIRE_ARM_TIMEOUT:
+            self.armed = False
+            logging.info("Fire: back to SAFE (no headset for %ds)", FIRE_ARM_TIMEOUT)
+        return self.armed
+
+    def arm(self, on):
+        self.armed = bool(on)
+        self.armed_at = time.time()
+        logging.info("Fire: %s", "ARMED" if self.armed else "SAFE")
+
+    def fire(self):
+        with self.lock:
+            if not self.is_armed():
+                return "safe"
+            if not self.method:
+                return "no-gpio"
+            now = time.time()
+            if now - self.last_shot < FIRE_COOLDOWN:
+                return "cooldown"
+            self.last_shot = now
+        threading.Thread(target=self._pulse, daemon=True).start()
+        return "fired"
+
+    def _pulse(self):
+        try:
+            self._set(True)
+            time.sleep(FIRE_PULSE)
+        finally:
+            self._set(False)              # always back low, whatever happens
+        logging.info("Fire: shot")
+
+
+gun = FireControl()
 
 
 # ============================== Secure server ================================
@@ -912,6 +988,10 @@ LOOK_PAGE = """<!DOCTYPE html>
         text-decoration:none}
   .backbtn:hover,.backbtn:focus,.backbtn:active{background:#7a6a2a;border-color:#e8d27a}
   #menu{padding-top:70px}
+  #bArm{font-weight:bold;letter-spacing:.05em}
+  #bArm.safe{background:#2e6b3a}
+  #bArm.armed{background:#c0282d}
+  #bArm.nogpio{background:#444}
   #modes{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-top:16px}
   #modes button{margin:0;padding:12px 0;font:bold 15px sans-serif;background:#000;
         border:2px solid #777;border-radius:8px}
@@ -923,11 +1003,14 @@ LOOK_PAGE = """<!DOCTYPE html>
 <a id="back" class="backbtn" href="#">&larr; Back</a>
 <div id="menu">
   <h1>Head tracking</h1>
-  <div class="small">The camera turns to follow your head. Look straight ahead and
-    press the trigger (or tap) at any time to re-centre.<br>
-    <b>Change view in VR:</b> press the trigger twice quickly (or double-tap).<br>
-    <b>Zoom:</b> click the top of the touchpad to zoom in, the bottom to zoom out (or swipe up / down).<br>
-    <b>To leave VR:</b> hold the trigger for 2 seconds, or press the controller's Back button.</div>
+  <div class="small">The camera turns to follow your head.<br>
+    <b>Fire:</b> trigger (only when ARMED).<br>
+    <b>Zoom:</b> click the top / bottom of the touchpad (or swipe up / down).<br>
+    <b>Change view:</b> click the right / left of the touchpad.<br>
+    <b>Re-centre:</b> click the middle of the touchpad, looking straight ahead.<br>
+    <b>Leave VR:</b> hold the middle of the touchpad for 2 seconds, or press Back.<br>
+    Phone in a headset: tap to re-centre, double-tap to change view.</div>
+  <button id="bArm" class="safe">SAFE - tap to ARM</button>
   <div id="modes">
     <button data-view="driver">DRIVER</button><button data-view="gunner">GUNNER</button>
     <button data-view="binos">BINOS</button><button data-view="clear">CLEAR</button>
@@ -996,6 +1079,7 @@ function recentre(){ recentreNext = true; }
       var r = JSON.parse(x.responseText);
       document.getElementById('servo').textContent = r.enabled
         ? 'Servos ready' : 'Servos not set up yet - head angles still work';
+      armed = !!r.armed; showArm(r.fire_ready);
     } catch(e) {}
   };
   x.send();
@@ -1173,14 +1257,38 @@ function zoomStep(dir){
   modeBanner = 'ZOOM ' + (Math.round(htZoom * 100) / 100) + 'x'; modeBannerUntil = Date.now() + 1200;
   sendHtZoom();
 }
-// Touchpad: click the top half to zoom in, bottom half to zoom out,
-// or swipe up / down. (Up on the pad is a negative y value.)
-var pad = {pressed: false, touched: false, y0: 0, y: 0, clicked: false};
-function handlePad(y, touched, pressed){
+function prevView(){
+  ov.view = VIEWS[(VIEWS.indexOf(ov.view) + VIEWS.length - 1) % VIEWS.length];
+  modeBanner = ov.view.toUpperCase(); modeBannerUntil = Date.now() + 1500;
+  setZoomForView(); showModeButtons();
+}
+
+// Touchpad (Up on the pad is a negative y value):
+//   click top / bottom   = zoom in / out   (or swipe up / down)
+//   click right / left   = next / previous view
+//   click middle         = re-centre;  hold middle 2 s = leave VR
+var exitVR = null;                                 // set when a VR session starts
+var pad = {pressed: false, touched: false, y0: 0, y: 0, clicked: false,
+           region: '', downAt: 0, held: false};
+function padRegion(x, y){
+  if (Math.abs(y) > 0.4 && Math.abs(y) >= Math.abs(x)) return y < 0 ? 'up' : 'down';
+  if (Math.abs(x) > 0.4) return x > 0 ? 'right' : 'left';
+  return 'middle';
+}
+function handlePad(x, y, touched, pressed){
+  var now = Date.now();
   if (pressed && !pad.pressed){                    // click started
-    if (y < -0.3) zoomStep(1); else if (y > 0.3) zoomStep(-1);
-    pad.clicked = true;
+    pad.region = padRegion(x, y); pad.downAt = now; pad.held = false; pad.clicked = true;
+    if (pad.region === 'up') zoomStep(1);
+    else if (pad.region === 'down') zoomStep(-1);
+    else if (pad.region === 'right') nextView();
+    else if (pad.region === 'left') prevView();
   }
+  if (pressed && pad.region === 'middle' && !pad.held && now - pad.downAt >= 2000){
+    pad.held = true;                               // held 2 s: leave VR
+    if (exitVR) exitVR();
+  }
+  if (!pressed && pad.pressed && pad.region === 'middle' && !pad.held) recentre();
   if (touched && !pad.touched){ pad.y0 = y; pad.clicked = false; }   // finger down
   if (touched) pad.y = y;
   if (!touched && pad.touched && !pad.clicked){     // finger lifted: was it a swipe?
@@ -1192,9 +1300,44 @@ function handlePad(y, touched, pressed){
 function padFromGamepad(gp, pressIndex){
   if (!gp || !gp.axes || gp.axes.length < 2) return;
   var b = gp.buttons[pressIndex] || {};
-  var y = gp.axes[1];
-  var touched = !!(b.touched || b.pressed || Math.abs(gp.axes[0]) > 0.02 || Math.abs(y) > 0.02);
-  handlePad(y, touched, !!b.pressed);
+  var x = gp.axes[0], y = gp.axes[1];
+  var touched = !!(b.touched || b.pressed || Math.abs(x) > 0.02 || Math.abs(y) > 0.02);
+  handlePad(x, y, touched, !!b.pressed);
+}
+
+// =================== Fire ===================
+var armed = false, flashStart = 0;
+function showArm(fireReady){
+  var b = document.getElementById('bArm');
+  if (fireReady === false){ b.className = 'nogpio'; b.textContent = 'Fire pin not available'; return; }
+  b.className = armed ? 'armed' : 'safe';
+  b.textContent = armed ? 'ARMED - tap for SAFE' : 'SAFE - tap to ARM';
+}
+function fire(){
+  if (!sendServos){                                // test mode: flash only
+    flashStart = Date.now(); modeBanner = 'TEST FIRE'; modeBannerUntil = Date.now() + 800;
+    return;
+  }
+  var x = new XMLHttpRequest();
+  x.open('POST', '/api/fire');
+  x.setRequestHeader('Content-Type', 'application/json');
+  x.onload = function(){
+    try {
+      var r = JSON.parse(x.responseText);
+      armed = r.armed;
+      if (r.result === 'fired') flashStart = Date.now();
+      else if (r.result === 'safe'){ modeBanner = 'SAFE'; modeBannerUntil = Date.now() + 1000; }
+      else if (r.result === 'no-gpio'){ modeBanner = 'NO FIRE PIN'; modeBannerUntil = Date.now() + 1200; }
+    } catch(e) {}
+  };
+  x.send('{}');
+}
+// White flash: full white for a moment, then fades back to the picture
+function drawFlash(c){
+  var t = Date.now() - flashStart;
+  if (t > 280) return;
+  c.fillStyle = 'rgba(255,255,255,' + (t < 70 ? 1 : 1 - (t - 70) / 210) + ')';
+  c.fillRect(0, 0, 640, 480);
 }
 
 // Trigger / tap: one press re-centres, two quick presses change the view
@@ -1224,6 +1367,7 @@ function composeFrame(){
     fctx.textAlign = 'center';
     fctx.fillText('L/R ' + Math.round(lastYaw) + '\u00b0   U/D ' + Math.round(lastPitch) + '\u00b0', 320, 452);
   }
+  drawFlash(fctx);
   return true;
 }
 function uploadFrame(){
@@ -1264,19 +1408,12 @@ function startXR(){
   setupGL(canvas, {xrCompatible: true});
   navigator.xr.requestSession('immersive-vr').then(function(session){
     session.updateRenderState({baseLayer: new XRWebGLLayer(session, gl)});
-    var pressStart = 0;
-    session.addEventListener('selectstart', function(){ pressStart = Date.now(); });
-    session.addEventListener('selectend', function(){
-      if (pressStart) pressed();         // short press (a long hold has already left VR)
-      pressStart = 0;
-    });
+    session.addEventListener('selectstart', fire);         // trigger = fire
+    exitVR = function(){ session.end(); };
     session.addEventListener('end', function(){ say('VR ended'); });
     session.requestReferenceSpace('local').then(function(space){
       recentre();
       session.requestAnimationFrame(function frame(t, f){
-        if (pressStart && Date.now() - pressStart >= 2000){   // trigger held: leave VR
-          pressStart = 0; session.end(); return;
-        }
         session.requestAnimationFrame(frame);
         for (var s = 0; s < session.inputSources.length; s++){
           var src = session.inputSources[s];
@@ -1309,14 +1446,20 @@ function startWebVR(){
   setupGL(canvas, {});
   var fd = new VRFrameData();
   window.addEventListener('vrdisplayactivate', recentre);
-  canvas.addEventListener('click', pressed);
+  exitVR = function(){ vrDisplay.exitPresent(); };
+  var trigWas = false;
   vrDisplay.requestPresent([{source: canvas}]).then(function(){
     recentre();
     vrDisplay.requestAnimationFrame(function frame(){
       vrDisplay.requestAnimationFrame(frame);
       vrDisplay.getFrameData(fd);
       var pads = navigator.getGamepads ? navigator.getGamepads() : [];
-      for (var g = 0; g < pads.length; g++) if (pads[g] && pads[g].axes.length >= 2){ padFromGamepad(pads[g], 0); break; }
+      for (var g = 0; g < pads.length; g++) if (pads[g] && pads[g].axes.length >= 2){
+        padFromGamepad(pads[g], 0);                       // Go: button 0 = touchpad
+        var trig = !!(pads[g].buttons[1] && pads[g].buttons[1].pressed);   // button 1 = trigger
+        if (trig && !trigWas) fire();
+        trigWas = trig; break;
+      }
       var o = fd.pose && fd.pose.orientation;
       if (o) { var a = anglesFromQuat(o[0], o[1], o[2], o[3]); report(a[0], a[1]); }
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -1398,6 +1541,13 @@ function startPhone(){
 }
 
 // =================== Buttons ===================
+document.getElementById('bArm').onclick = function(){
+  var x = new XMLHttpRequest();
+  x.open('POST', '/api/arm');
+  x.setRequestHeader('Content-Type', 'application/json');
+  x.onload = function(){ try { armed = JSON.parse(x.responseText).armed; showArm(); } catch(e) {} };
+  x.send(JSON.stringify({armed: !armed}));
+};
 (function(){
   var bs = document.querySelectorAll('#modes button');
   for (var i = 0; i < bs.length; i++) bs[i].onclick = function(){
@@ -1717,7 +1867,8 @@ class StreamingHandler(server.BaseHTTPRequestHandler):
         elif path == "/api/servo":
             self._json({"enabled": servos.enabled,
                         "pan": round(servos.current[0], 1),
-                        "tilt": round(servos.current[1], 1)})
+                        "tilt": round(servos.current[1], 1),
+                        "armed": gun.is_armed(), "fire_ready": gun.method is not None})
         elif path == "/settings":
             self._send(SETTINGS_PAGE.replace("__HOTSPOT__", HOTSPOT_SSID))
         elif path == "/api/zoom":
@@ -1759,6 +1910,11 @@ class StreamingHandler(server.BaseHTTPRequestHandler):
                 return self._json({"ok": False, "error": "unknown mode"}, 400)
             set_startup_mode(mode)
             self._json({"ok": True, "startup": mode})
+        elif self.path == "/api/arm":
+            gun.arm(body.get("armed"))
+            self._json({"armed": gun.armed})
+        elif self.path == "/api/fire":
+            self._json({"result": gun.fire(), "armed": gun.armed})
         elif self.path == "/api/look":
             try:
                 servos.look(body.get("yaw", 0), body.get("pitch", 0))
@@ -1867,6 +2023,7 @@ if __name__ == "__main__":
     picam2.start_recording(MJPEGEncoder(), FileOutput(output), quality=QUALITY)
 
     servos.start()
+    gun.start()
 
     try:
         httpsd = SecureServer(("", SECURE_PORT), StreamingHandler, make_ssl_context())
